@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (2026-12-18)
+## 1.1.0 (2026-12-17)
 Revision after the review of the SoftwareX submission.
 * `virtual --refit`: strict hold-out validation; the disc model (stiffness, preload, damping, dry friction) is
   refitted without the predicted run, in addition to the mean-load model and the load fluctuation, which were
