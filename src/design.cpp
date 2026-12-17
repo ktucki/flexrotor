@@ -58,13 +58,13 @@ std::vector<double> ou_process(double sd, double tau, double dt, size_t n, Rng& 
     return x;
 }
 
-DiscStats disc_stats(const std::vector<double>& a, double amax, size_t i0, size_t i1) {
+DiscStats disc_stats(const std::vector<double>& a, double amax, size_t i0, size_t i1, double band) {
     if (i1 == 0 || i1 > a.size()) i1 = a.size();
     std::vector<double> w(a.begin() + i0, a.begin() + i1);
     if (w.empty()) throw std::runtime_error("disc_stats: empty window");
     DiscStats s;
     s.mean = mean(w); s.sd = stdev(w); s.p05 = percentile(w, 5); s.p95 = percentile(w, 95);
-    for (double v : w) { if (v < 0.5) s.low += 1; else if (v > amax - 0.5) s.up += 1; else s.mid += 1; }
+    for (double v : w) { if (v < band) s.low += 1; else if (v > amax - band) s.up += 1; else s.mid += 1; }
     s.low /= w.size(); s.mid /= w.size(); s.up /= w.size();
     return s;
 }
@@ -100,6 +100,12 @@ double gerber_nf(double sa, double sm, double Se, double Sut) {
 
 SpringCheck check_spring(const TorsionSpring& s, double Mstar, double M_lo, double M_hi, double amax_deg, double stress_factor,
                          double M_fl, double r6, double r5) {
+    SpringCriteria cr; cr.stress_factor = stress_factor; cr.M_fl = M_fl; cr.r6 = r6; cr.r5 = r5;
+    return check_spring(s, Mstar, M_lo, M_hi, amax_deg, cr);
+}
+
+SpringCheck check_spring(const TorsionSpring& s, double Mstar, double M_lo, double M_hi, double amax_deg, const SpringCriteria& cr) {
+    const double stress_factor = cr.stress_factor, M_fl = cr.M_fl, r6 = cr.r6, r5 = cr.r5;
     SpringCheck c;
     c.k = spring_rate(s);
     c.beta = Mstar * 1e3 / c.k;
@@ -112,7 +118,8 @@ SpringCheck check_spring(const TorsionSpring& s, double Mstar, double M_lo, doub
     c.sigma_hi = c.q * M_hi * 1e3 / W;
     const double Rm = s.Rm > 0 ? s.Rm : wire_rm_dh(s.d);
     c.sigma_allow = stress_factor * Rm;
-    c.stress_ok = c.sigma_end <= c.sigma_allow;
+    c.sigma_end_q = c.q * c.sigma_end;
+    c.stress_ok = (cr.static_q ? c.sigma_end_q : c.sigma_end) <= c.sigma_allow;
     const double th = c.beta + amax_deg;                     // twist at the end stop, deg (winding direction)
     c.Di_end = s.D * s.n / (s.n + th / 360.0) - s.d;
     c.Do = s.D + s.d;
@@ -124,12 +131,22 @@ SpringCheck check_spring(const TorsionSpring& s, double Mstar, double M_lo, doub
         c.sigma_fm = c.q * (M_hi - M_fl) * 1e3 / W;
         c.nf_fl = gerber_nf(c.sigma_fa, c.sigma_fm, gerber_se(r6 * Rm, Rm), Rm);
     }
+    if (cr.nf_min > 0) {
+        c.fatigue_ok = (r5 <= 0 || c.nf_range >= cr.nf_min) && (M_fl <= 0 || r6 <= 0 || c.nf_fl >= cr.nf_min);
+    }
     return c;
 }
 
 std::vector<std::pair<TorsionSpring, SpringCheck>> design_springs(double k_min, double Mstar, double M_lo, double M_hi,
                                                                   double amax_deg, const SpringLimits& lim, double E,
                                                                   double stress_factor) {
+    SpringCriteria cr; cr.stress_factor = stress_factor; cr.r5 = 0; cr.r6 = 0;   // 1.0.0 behaviour: static check only
+    return design_springs(k_min, Mstar, M_lo, M_hi, amax_deg, lim, E, cr);
+}
+
+std::vector<std::pair<TorsionSpring, SpringCheck>> design_springs(double k_min, double Mstar, double M_lo, double M_hi,
+                                                                  double amax_deg, const SpringLimits& lim, double E,
+                                                                  const SpringCriteria& cr) {
     std::vector<double> ds = lim.d_list;
     if (ds.empty()) ds = {3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0};
     std::vector<std::pair<TorsionSpring, SpringCheck>> out;
@@ -139,8 +156,8 @@ std::vector<std::pair<TorsionSpring, SpringCheck>> design_springs(double k_min, 
             TorsionSpring s; s.d = d; s.D = D; s.E = E;
             s.n = std::floor(coils_for_rate(k_min, d, D, E) * 4.0) / 4.0;   // quarter turns, rate >= k_min
             if (s.n < 2) continue;
-            auto c = check_spring(s, Mstar, M_lo, M_hi, amax_deg, stress_factor);
-            if (!c.stress_ok || c.Di_end < lim.Di_min || c.Lk > lim.L_max) continue;
+            auto c = check_spring(s, Mstar, M_lo, M_hi, amax_deg, cr);
+            if (!c.stress_ok || !c.fatigue_ok || c.Di_end < lim.Di_min || c.Lk > lim.L_max) continue;
             if (!found || c.Do < best.second.Do - 1e-9) { best = {s, c}; found = true; }   // most compact
         }
         if (found) out.push_back(best);
@@ -157,6 +174,92 @@ double tip_distance(const RowGeometry& g, double psi1, double psi2) {
             const double dy = (g.a - g.r * std::cos(a2)) - g.r * std::cos(a1);
             const double dx = g.r * std::sin(a2) - g.r * std::sin(a1);
             best = std::min(best, std::hypot(dx, dy));
+        }
+    return best;
+}
+
+template <class F> static double worst_distance(const RowGeometry& g, double a_lo, double a_hi, double step, F dist) {
+    if (a_hi < a_lo || step <= 0) throw std::runtime_error("worst distance: angle range");
+    const double d2r = PI / 180.0, phi = g.phi_deg * d2r, per = 2 * PI / g.z;
+    const int nt = std::max(36, (int)std::ceil(rad2deg(per) / step)), na = std::max(1, (int)std::ceil((a_hi - a_lo) / step));
+    double best = 1e9, bt = 0, b1 = a_lo, b2 = a_lo;
+    for (int it = 0; it < nt; ++it) {
+        const double th = per * it / nt;
+        for (int i = 0; i <= na; ++i) {
+            const double a1 = a_lo + (a_hi - a_lo) * i / na;
+            for (int j = 0; j <= na; ++j) {
+                const double a2 = a_lo + (a_hi - a_lo) * j / na;
+                const double dd = dist(g, th - a1 * d2r, th + phi - a2 * d2r);
+                if (dd < best) { best = dd; bt = th; b1 = a1; b2 = a2; }
+            }
+        }
+    }
+    double h = step;   // local refinement: coordinate search with a shrinking step
+    for (int it = 0; it < 200 && h > 1e-5; ++it) {
+        bool imp = false;
+        for (int c = 0; c < 3; ++c)
+            for (double sgn : {-1.0, 1.0}) {
+                double t = bt, x1 = b1, x2 = b2;
+                if (c == 0) t += sgn * h * d2r;
+                else if (c == 1) x1 = std::min(a_hi, std::max(a_lo, x1 + sgn * h));
+                else x2 = std::min(a_hi, std::max(a_lo, x2 + sgn * h));
+                const double dd = dist(g, t - x1 * d2r, t + phi - x2 * d2r);
+                if (dd < best - 1e-15) { best = dd; bt = t; b1 = x1; b2 = x2; imp = true; }
+            }
+        if (!imp) h *= 0.5;
+    }
+    return best;
+}
+
+double worst_tip_distance(const RowGeometry& g, double a_lo, double a_hi, double step) {
+    return worst_distance(g, a_lo, a_hi, step, [](const RowGeometry& q, double p1, double p2) { return tip_distance(q, p1, p2); });
+}
+
+static double seg_point(double px, double py, double ax, double ay, double bx, double by) {
+    const double ux = bx - ax, uy = by - ay, L2 = ux * ux + uy * uy;
+    double s = L2 > 0 ? ((px - ax) * ux + (py - ay) * uy) / L2 : 0;
+    s = std::min(1.0, std::max(0.0, s));
+    return std::hypot(px - ax - s * ux, py - ay - s * uy);
+}
+static double seg_seg(const double* p, const double* q) {   // p = {x1,y1,x2,y2}
+    auto cr = [](double ax, double ay, double bx, double by, double cx, double cy) { return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax); };
+    const double d1 = cr(p[0], p[1], p[2], p[3], q[0], q[1]), d2 = cr(p[0], p[1], p[2], p[3], q[2], q[3]);
+    const double d3 = cr(q[0], q[1], q[2], q[3], p[0], p[1]), d4 = cr(q[0], q[1], q[2], q[3], p[2], p[3]);
+    if (d1 * d2 < 0 && d3 * d4 < 0) return 0.0;
+    return std::min({seg_point(p[0], p[1], q[0], q[1], q[2], q[3]), seg_point(p[2], p[3], q[0], q[1], q[2], q[3]),
+                     seg_point(q[0], q[1], p[0], p[1], p[2], p[3]), seg_point(q[2], q[3], p[0], p[1], p[2], p[3])});
+}
+
+double tine_distance(const RowGeometry& g, double psi1, double psi2) {
+    if (g.w <= 0) return tip_distance(g, psi1, psi2) - g.t;
+    const double h = 0.5 * g.w;
+    double best = 1e9;
+    for (int p = 0; p < g.z; ++p)
+        for (int q = 0; q < g.z; ++q) {
+            const double a1 = psi1 + 2 * PI * p / g.z, a2 = psi2 + 2 * PI * q / g.z;
+            const double c1x = g.r * std::sin(a1), c1y = g.r * std::cos(a1), t1x = std::cos(a1), t1y = -std::sin(a1);
+            const double c2x = g.r * std::sin(a2), c2y = g.a - g.r * std::cos(a2), t2x = std::cos(a2), t2y = std::sin(a2);
+            const double s1[4] = {c1x - h * t1x, c1y - h * t1y, c1x + h * t1x, c1y + h * t1y};
+            const double s2[4] = {c2x - h * t2x, c2y - h * t2y, c2x + h * t2x, c2y + h * t2y};
+            best = std::min(best, seg_seg(s1, s2));
+        }
+    return best - g.t;
+}
+
+double worst_tine_distance(const RowGeometry& g, double a_lo, double a_hi, double step) {
+    return worst_distance(g, a_lo, a_hi, step, [](const RowGeometry& q, double p1, double p2) { return tine_distance(q, p1, p2); });
+}
+
+double min_tip_distance(const RowGeometry& g, double omega, const std::vector<double>& al1, const std::vector<double>& al2,
+                        double dt, int nsub, size_t i0) {
+    const double d2r = PI / 180.0, phi = g.phi_deg * d2r;
+    nsub = std::max(1, nsub);
+    double best = 1e9;
+    for (size_t i = i0; i < al1.size(); ++i)
+        for (int s = 0; s < (i + 1 < al1.size() ? nsub : 1); ++s) {
+            const double f = double(s) / nsub, th = omega * ((i - i0) + f) * dt;
+            const double a1 = s ? al1[i] + f * (al1[i + 1] - al1[i]) : al1[i], a2 = s ? al2[i] + f * (al2[i + 1] - al2[i]) : al2[i];
+            best = std::min(best, tip_distance(g, th - a1 * d2r, th + phi - a2 * d2r));
         }
     return best;
 }

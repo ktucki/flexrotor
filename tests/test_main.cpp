@@ -199,6 +199,38 @@ int main() {
         near(Q.clear_rigid, P.dmin_rigid, 1e-4, "row and pair commands: same rigid tip distance");
     }
 
+    // ---- since 1.1.0: acceptance criteria of the spring, worst-case tip distance, configuration keys
+    {
+        TorsionSpring e; e.d = 6.5; e.D = 63.2; e.n = 4.5;
+        SpringCriteria cr; cr.M_fl = 1.645 * 1.5;
+        auto a0 = check_spring(e, 15.281, 15.281, 27.373, 36.0, cr);
+        near(a0.sigma_end_q, a0.q * a0.sigma_end, 1e-9, "stress at the end stop with the correction factor q");
+        cr.static_q = true; auto a1 = check_spring(e, 15.281, 15.281, 27.373, 36.0, cr);
+        check(a0.stress_ok && !a1.stress_ok, "static check with q rejects the 36 deg spring (1132 > 1092 N/mm2)", a1.sigma_end_q, a1.sigma_allow);
+        SpringCriteria cf; cf.M_fl = 1.645 * 1.5; cf.nf_min = 1.2;
+        auto a2 = check_spring(e, 15.281, 15.281, 27.373, 36.0, cf);
+        check(!a2.fatigue_ok && a2.nf_range < 1.2, "fatigue criterion nf_min = 1.2 rejects the spring with nf 1.12", a2.nf_range, 1.2);
+        SpringLimits lim; lim.Do_max = 80; lim.L_max = 120;
+        auto D = design_springs(134, 15.3, 15.3, 27.4, 90.0, lim, 206000, cf);
+        bool ok = !D.empty(); for (auto& x : D) ok = ok && x.second.fatigue_ok && x.second.nf_range >= 1.2 && x.second.nf_fl >= 1.2;
+        check(ok, "designed springs meet the fatigue criterion", ok, 1);
+        RowGeometry G; G.r = 0.11; G.z = 2; G.a = 0.217; G.phi_deg = 90;
+        std::vector<double> z0((size_t)(4.0 / 0.002), 0.0);
+        auto Q = row_analysis(G, 200 * PI / 30, 0.28, z0, z0, 0.002);
+        near(worst_tip_distance(G, 0, 0), Q.clear_rigid, 1e-6, "worst case with rigid discs equals the rigid tip distance");
+        std::vector<double> a1v(2000), a2v(2000);
+        for (size_t i = 0; i < a1v.size(); ++i) { a1v[i] = 20 + 15 * std::sin(0.37 * i); a2v[i] = 20 + 15 * std::cos(0.23 * i); }
+        const double w = worst_tip_distance(G, 5, 35), s1 = min_tip_distance(G, 200 * PI / 30, a1v, a2v, 0.002, 1), s8 = min_tip_distance(G, 200 * PI / 30, a1v, a2v, 0.002, 8);
+        check(w <= s8 + 1e-12 && s8 <= s1 + 1e-12, "worst case <= simulation between samples <= simulation at samples", w, s8);
+        RowGeometry Gt = G; 
+        near(tine_distance(Gt, 0.3, 1.9), tip_distance(Gt, 0.3, 1.9), 1e-12, "blade clearance without width and thickness equals the tip distance");
+        Gt.w = 0.070; Gt.t = 0.007;
+        check(tine_distance(Gt, 0.3, 1.9) <= tip_distance(G, 0.3, 1.9) - 0.007 + 1e-12, "blade clearance not larger than tip distance minus thickness", tine_distance(Gt, 0.3, 1.9), tip_distance(G, 0.3, 1.9));
+        near(worst_tine_distance(Gt, 0, 0), 0.0927, 0.001, "rigid blades 70 x 7 mm, 90 deg offset: clearance (independent brute force)");
+        RigConfig c = read_config(std::string(FLEXROTOR_SOURCE_DIR) + "/examples/rig_alt.cfg");
+        check(c.radius == 0.125 && c.disc.amax == 60 && c.fatigue_nf_min == 1.1 && !c.static_q && c.z == 2, "rig_alt.cfg: changed keys read, others default", c.disc.amax, 60);
+    }
+
     std::printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

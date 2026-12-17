@@ -28,7 +28,8 @@ RigConfig read_config(const std::string& path) {
         {"phase_deg", &c.phase_deg}, {"spring_d", &c.spring.d}, {"spring_D", &c.spring.D}, {"spring_n", &c.spring.n},
         {"spring_E", &c.spring.E}, {"spring_Rm", &c.spring.Rm}, {"Do_max", &c.limits.Do_max}, {"Di_min", &c.limits.Di_min},
         {"L_max", &c.limits.L_max}, {"stress_factor", &c.stress_factor}, {"load_corr", &c.load_corr},
-        {"fatigue_r6", &c.fatigue_r6}, {"fatigue_r5", &c.fatigue_r5}};
+        {"fatigue_r6", &c.fatigue_r6}, {"fatigue_r5", &c.fatigue_r5},
+        {"static_q", &c.static_q_d}, {"fatigue_nf_min", &c.fatigue_nf_min}, {"tine_thickness", &c.tine_thickness}, {"tine_width", &c.tine_width}};
     std::map<std::string, int*> n = {
         {"col_t", &c.ch.t}, {"col_shaft", &c.ch.shaft}, {"col_disc", &c.ch.disc}, {"col_cart", &c.ch.cart},
         {"col_torque", &c.ch.torque}, {"col_speed", &c.ch.speed}, {"z", &c.z}};
@@ -55,6 +56,10 @@ RigConfig read_config(const std::string& path) {
             throw std::runtime_error(path + ":" + std::to_string(ln) + ": " + e.what());
         }
     }
+    if (c.static_q_d != 0 && c.static_q_d != 1) throw std::runtime_error(path + ": static_q must be 0 or 1");
+    c.static_q = c.static_q_d != 0;
+    if (c.fatigue_nf_min < 0 || c.tine_thickness < 0 || c.tine_width < 0)
+        throw std::runtime_error(path + ": fatigue_nf_min and tine_thickness must not be negative");
     if (c.ch.counts_per_rev <= 0 || c.ch.dt_nominal <= 0 || c.disc.J <= 0 || c.disc.amax <= 0 || c.z < 1)
         throw std::runtime_error(path + ": counts_per_rev, dt_nominal, J, amax and z must be positive");
     if (c.spring.d <= 0 || c.spring.D <= c.spring.d || c.spring.n <= 0 || c.spring.E <= 0 || c.stress_factor <= 0 || c.fatigue_r6 <= 0 || c.fatigue_r5 <= 0 || c.fatigue_r6 >= 1 || c.fatigue_r5 >= 1 ||

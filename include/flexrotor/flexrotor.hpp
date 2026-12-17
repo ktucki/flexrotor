@@ -240,7 +240,8 @@ std::vector<double> ou_process(double sd, double tau, double dt, size_t n, Rng& 
 
 // Statistics of a disc angle series (deg) and the time fractions at the stops.
 struct DiscStats { double mean = 0, sd = 0, p05 = 0, p95 = 0, low = 0, mid = 0, up = 0; };
-DiscStats disc_stats(const std::vector<double>& a, double amax, size_t i0 = 0, size_t i1 = 0);
+// A sample counts as resting on a stop when it is within 'band' degrees of it (0.5 deg; since 1.1.0 adjustable).
+DiscStats disc_stats(const std::vector<double>& a, double amax, size_t i0 = 0, size_t i1 = 0, double band = 0.5);
 
 // Torsion spring with straight legs after EN 13906-3 (body only, legs neglected).
 struct TorsionSpring {
@@ -264,9 +265,17 @@ struct SpringCheck {
     // stress S_r = r6 Rm (1e6) or r5 Rm (1e5) of torsion springs from patented wire, not shot peened (SMI handbook).
     double sigma_fa = 0, sigma_fm = 0;       // amplitude and mean stress of the fluctuation
     double nf_fl = 0, nf_range = 0;          // fatigue safety factors (0: not evaluated)
+    double sigma_end_q = 0;                  // since 1.1.0: bending stress at the end stop with the correction factor q
+    bool fatigue_ok = true;                  // since 1.1.0: both fatigue safety factors >= nf_min (true when not enforced)
 };
 SpringCheck check_spring(const TorsionSpring& s, double Mstar, double M_lo, double M_hi, double amax_deg,
                          double stress_factor = 0.7, double M_fl = 0, double r6 = 0.50, double r5 = 0.53);
+// Acceptance criteria of a spring (since 1.1.0). The static check compares the bending stress at the end stop
+// with stress_factor * Rm without the correction factor q, as EN 13906-3 does for static loading; static_q = true
+// applies q also in the static check. nf_min > 0 makes the fatigue safety factors (Gerber, fluctuation amplitude
+// M_fl at 1e6 cycles and the operating range at 1e5 cycles) an acceptance criterion of the spring selection.
+struct SpringCriteria { double stress_factor = 0.7; bool static_q = false; double M_fl = 0, r6 = 0.50, r5 = 0.53, nf_min = 0; };
+SpringCheck check_spring(const TorsionSpring& s, double Mstar, double M_lo, double M_hi, double amax_deg, const SpringCriteria& cr);
 // Gerber criterion: endurance amplitude from the strength of a repeated stress S_r, and the safety factor
 double gerber_se(double Sr, double Sut);
 double gerber_nf(double sa, double sm, double Se, double Sut);
@@ -277,12 +286,18 @@ struct SpringLimits { double Do_max = 70, Di_min = 37.7, L_max = 40, D_step = 0.
 std::vector<std::pair<TorsionSpring, SpringCheck>> design_springs(double k_min, double Mstar, double M_lo, double M_hi,
                                                                   double amax_deg, const SpringLimits& lim,
                                                                   double E = 206000, double stress_factor = 0.7);
+std::vector<std::pair<TorsionSpring, SpringCheck>> design_springs(double k_min, double Mstar, double M_lo, double M_hi,
+                                                                  double amax_deg, const SpringLimits& lim, double E,
+                                                                  const SpringCriteria& cr);
 
 // Two adjacent counter-rotating rotors of a row (rotor 2 is the mirror image of rotor 1 about the
 // line midway between the axes) moving forward at speed u. Tine tip paths in the soil, minimum
 // tip-to-tip distance in every shaft revolution and the largest soil element not crossed by any
 // tip path (diameter of the largest empty circle; the row is laterally periodic with period 2a).
-struct RowGeometry { double r = 0.11, a = 0.217, phi_deg = 90; int z = 2; };
+// w, t (since 1.1.0): width of the tine blade, tangential to the tip circle, and its thickness (m); with w > 0
+// the clearance functions measure the distance between the blades (segments of length w centred on the tips,
+// minus the thickness t) instead of the distance between the tip points.
+struct RowGeometry { double r = 0.11, a = 0.217, phi_deg = 90; int z = 2; double w = 0, t = 0; };
 struct RowResult {
     double clear_min = 0, clear_rigid = 0;   // m
     double uncut = 0, uncut_rigid = 0;       // m
@@ -294,6 +309,18 @@ RowResult row_analysis(const RowGeometry& g, double omega, double u, const std::
                        const std::vector<double>& alpha2_deg, double dt, double res = 0.001, double plot_len = 0,
                        double uncut_len = 2.0);
 double tip_distance(const RowGeometry& g, double psi1, double psi2);   // minimum over the tine pairs, m
+// Deterministic worst case (since 1.1.0): the smallest tip-to-tip distance over all shaft angles and all
+// combinations of the two disc angles within [a_lo, a_hi] (deg), searched on a grid of 'step' deg and refined
+// locally; it does not depend on the load history and bounds every simulated result for this angle range.
+double worst_tip_distance(const RowGeometry& g, double a_lo, double a_hi, double step = 1.0);
+// Clearance between the tine blades of the two rotors (since 1.1.0): segments of length g.w tangential to the tip
+// circle and centred on the tips, minus the thickness g.t; equals tip_distance for g.w = g.t = 0.
+double tine_distance(const RowGeometry& g, double psi1, double psi2);
+double worst_tine_distance(const RowGeometry& g, double a_lo, double a_hi, double step = 1.0);
+// Minimum tip-to-tip distance including the instants between the samples (since 1.1.0): the disc angles are
+// interpolated linearly with nsub points per sampling period (1: samples only).
+double min_tip_distance(const RowGeometry& g, double omega, const std::vector<double>& al1, const std::vector<double>& al2,
+                        double dt, int nsub, size_t i0 = 0);
 
 // Test rig and rotor description read from a plain 'key = value' file, so that records of
 // another logger, rotor or coupling can be processed without recompiling. Unknown keys are
@@ -311,6 +338,12 @@ struct RigConfig {
     SpringLimits limits;        // envelope for the spring design
     double stress_factor = 0.7; // permissible static bending stress / Rm
     double fatigue_r6 = 0.50, fatigue_r5 = 0.53;   // strength of a repeated stress / Rm at 1e6 and 1e5 cycles
+    // since 1.1.0
+    bool static_q = false;      // static stress check with the correction factor q
+    double static_q_d = 0;      // (file value of static_q, 0 or 1)
+    double fatigue_nf_min = 0;  // minimum fatigue safety factor in the spring selection (0: reported, not enforced)
+    double tine_thickness = 0.007;  // m, thickness of the tine blade (prototype: assembly drawing, scale 1:2)
+    double tine_width = 0.070;      // m, width of the tine blade, tangential to the tip circle (0: tips only)
     double load_corr = 0;       // correlation of the slow soil loads of adjacent rotors (design path)
 };
 RigConfig read_config(const std::string& path);

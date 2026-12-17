@@ -8,7 +8,7 @@
 
 namespace fr {
 
-std::string version() { return "1.0.0"; }
+std::string version() { return "1.1.0"; }
 
 static bool parse_row(const std::string& line, std::vector<double>& v) {
     v.clear();

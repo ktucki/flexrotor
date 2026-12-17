@@ -40,8 +40,9 @@ std::vector<Entry> read_table(const std::string& path) {
 struct Args {
     std::string cmd, table, out = ".", setting, params, config, tag;
     std::string phase = "";
-    int order = 2, z = -1, reps = 40;
-    double duration = 30, soil_scale = 1.0;
+    int order = 2, z = -1, reps = 40, seed = 0, nsub = 10;
+    double duration = 30, soil_scale = 1.0, sd_scale = 1.0, tau_scale = 1.0, corr = -9, stop_band = 0.5;
+    bool refit = false;
     double radius = -1, h = -1, b = -1, sigma = 1.5, zq = 1.645, shift = -1, phi = -1, spacing = -1;
     bool help = false;
 };
@@ -70,6 +71,13 @@ Args parse(int argc, char** argv) {
         else if (k == "--duration") a.duration = std::stod(val());
         else if (k == "--soil-scale") a.soil_scale = std::stod(val());
         else if (k == "--tag") a.tag = val();
+        else if (k == "--refit") a.refit = true;
+        else if (k == "--sd-scale") a.sd_scale = std::stod(val());
+        else if (k == "--tau-scale") a.tau_scale = std::stod(val());
+        else if (k == "--seed") a.seed = std::stoi(val());
+        else if (k == "--corr") a.corr = std::stod(val());
+        else if (k == "--nsub") a.nsub = std::stoi(val());
+        else if (k == "--stop-band") a.stop_band = std::stod(val());
         else if (k == "-h" || k == "--help") a.help = true;
         else if (a.table.empty()) a.table = k;
         else throw std::runtime_error("unknown argument " + k);
@@ -200,8 +208,12 @@ Commands
                mean-load model and the load fluctuation of the other runs
   spring       torsion spring after EN 13906-3: stress check of the coupling spring
                and the most compact springs that satisfy the selection rule
-  row          two adjacent rotors designed from the geometry: tine clearance and
+  row          two adjacent rotors designed from the geometry: tip-to-tip distance and
                largest uncut soil element over the spacing and the phase offset
+  sensitivity  calibration checks: inertia term of the disc, shaft acceleration and
+               identified parameters for other low-pass cut-off frequencies
+  convergence  numerical settings: RK4 sub-steps, time resolution of the minimum
+               tip distance and raster resolution of the uncut element
   pair         prediction for two adjacent counter-rotating rotors on a common gear
                train: relative disc angle, tine-order torque of the pair and tip
                distance (each rotor carries the load measured on one rotor)
@@ -229,6 +241,12 @@ Options
   --duration s  'row': simulated time, s (30)
   --soil-scale f 'virtual': mean soil torque multiplied by f (harder soil; 1)
   --tag name    'virtual': output file virtual_name.csv
+  --refit       'virtual': refit the disc model without the predicted run (strict hold-out)
+  --sd-scale f, --tau-scale f, --seed n
+                'virtual': scale the fluctuation SD and correlation time, change the random numbers
+  --nsub n      'virtual': RK4 sub-steps per sample (10)
+  --stop-band b 'virtual': a sample within b deg of a stop counts as resting on it (0.5)
+  --corr c      'row': correlation of the slow soil loads of adjacent rotors (-1..1; default load_corr)
   --spacing a   'pair', 'row': axis distance of adjacent rotors, m (0.217; tip distance only
                 if given and smaller than twice the tip radius)
 )";
@@ -411,7 +429,7 @@ int main(int argc, char** argv) {
             std::printf("LOO chain prediction of the disc angle: RMSE %.2f deg  R2 %.3f  (torque RMSE %.2f N*m)\n", Lo.rmse_alpha, Lo.r2_alpha, Lo.rmse_M);
             for (double sc : {1.0, 1.5}) {
                 auto sr = K.rule(a, sc);
-                std::printf("selection rule (soil scale %.1f): torque %.1f-%.1f N*m  ->  k >= %.0f N*mm/deg, threshold torque ~ %.1f N*m\n", sc, sr.M_lo, sr.M_hi, sr.k_min, sr.M_lo);
+                std::printf("selection rule (soil scale %.1f): torque %.1f-%.1f N*m  ->  k >= %.0f N*mm/deg, design threshold torque M*d ~ %.1f N*m\n", sc, sr.M_lo, sr.M_hi, sr.k_min, sr.M_lo);
             }
             std::ofstream f(o + "variants.csv");
             f << "setting,variant,omega_rad_s,u_m_s,bite_mm,M_Nm,alpha_deg,M_pred_loo,alpha_pred_loo\n";
@@ -439,36 +457,72 @@ int main(int argc, char** argv) {
             const DiscParams p = read_params(a.params);
             std::vector<Fluct> F; for (auto& r : R) F.push_back(fluctuation(r));
             std::ofstream f(o + "virtual" + (a.tag.empty() ? "" : "_" + a.tag) + ".csv");
-            f << "run,M_meas_Nm,M_pred_Nm,sd_used_Nm,tau_used_s,a_mean_meas,a_mean_pred,a_sd_meas,a_sd_pred,a_p05_meas,a_p05_pred,a_p95_meas,a_p95_pred,end_meas,end_pred,init_meas,init_pred\n";
-            std::printf("virtual soil bin test (%d realisations per run; each run predicted without its own record)\n", a.reps);
+            f << "run,M_meas_Nm,M_pred_Nm,sd_used_Nm,tau_used_s,a_mean_meas,a_mean_pred,a_sd_meas,a_sd_pred,a_p05_meas,a_p05_pred,a_p95_meas,a_p95_pred,end_meas,end_pred,init_meas,init_pred,"
+                 "k_used,preload_used,mu_used,Mc_used,a_mean_pred_min,a_mean_pred_max,end_pred_min,end_pred_max\n";
+            std::printf("virtual soil bin test (%d realisations per run; each run predicted without its own record%s)\n", a.reps,
+                        a.refit ? "; disc model refitted without the run" : "; disc model from --params");
+            if (a.sd_scale != 1 || a.tau_scale != 1 || a.seed) std::printf("fluctuation SD x %.2f, correlation time x %.2f, seed offset %d\n", a.sd_scale, a.tau_scale, a.seed);
             std::printf("%-8s %7s %7s | %15s | %13s | %13s\n", "run", "M meas", "M pred", "alpha mean m/p", "alpha SD m/p", "end stop m/p");
-            double se = 0, ss = 0, mm = 0; std::vector<double> am;
+            std::vector<double> eA, eS, eE, eI, am; double ss = 0, mm = 0;
             for (size_t j = 0; j < R.size(); ++j) {
                 const Run& r = R[j];
                 const Entry* e = nullptr; for (auto& x : T) if (x.name == r.name) e = &x;
                 const double Mp = a.soil_scale * K.Lo.M_pred[K.variant(e->setting, e->variant)];
                 double s2 = 0; std::vector<double> taus;
                 for (size_t i = 0; i < R.size(); ++i) if (i != j) { s2 += F[i].sd * F[i].sd; taus.push_back(F[i].tau); }
-                Fluct fj; fj.sd = std::sqrt(s2 / taus.size()); fj.tau = percentile(taus, 50);
+                Fluct fj; fj.sd = a.sd_scale * std::sqrt(s2 / taus.size()); fj.tau = a.tau_scale * percentile(taus, 50);
+                DiscParams pj = p;
+                if (a.refit) {   // every data-derived parameter of the disc model is estimated without the held-out run
+                    std::vector<const Run*> tr; for (size_t i = 0; i < R.size(); ++i) if (i != j) tr.push_back(&R[i]);
+                    FitOptions fo; fo.base = rig.disc; auto Fj = fit(tr, fo);
+                    pj.k = Fj.p.k; pj.preload = Fj.p.preload; pj.mu = Fj.p.mu; pj.Mc = Fj.p.Mc;
+                }
                 size_t s0 = r.in_soil.size(), cnt = 0;
                 for (size_t i = 0; i < r.in_soil.size(); ++i) if (r.in_soil[i]) { s0 = std::min(s0, i); ++cnt; }
                 const size_t i0 = s0 + (size_t)(0.2 * cnt), i1 = s0 + (size_t)(0.8 * cnt), n = i1 - i0, warm = (size_t)(3.0 / r.dt);
-                auto m = disc_stats(r.alpha_deg, p.amax, i0, i1);
-                DiscStats q; Rng g(1000 + (unsigned)j);
+                auto mst = disc_stats(r.alpha_deg, pj.amax, i0, i1, a.stop_band);
+                // statistics of each realisation are averaged over the realisations (the 5 % and 95 % values are the
+                // means of the percentiles of the single realisations); min/max: spread between the realisations
+                DiscStats q; Rng g(1000 + (unsigned)j + 7919u * (unsigned)a.seed);
+                double qmin = 1e9, qmax = -1e9, umin = 1e9, umax = -1e9;
                 for (int k = 0; k < a.reps; ++k) {
                     auto x = ou_process(fj.sd, fj.tau, r.dt, warm + n, g);
                     for (double& v : x) v += Mp;
-                    auto st = disc_stats(simulate(x, r.dt, p, 10), p.amax, warm, warm + n);
+                    auto st = disc_stats(simulate(x, r.dt, pj, a.nsub), pj.amax, warm, warm + n, a.stop_band);
                     q.mean += st.mean; q.sd += st.sd; q.p05 += st.p05; q.p95 += st.p95; q.low += st.low; q.up += st.up;
+                    qmin = std::min(qmin, st.mean); qmax = std::max(qmax, st.mean); umin = std::min(umin, st.up); umax = std::max(umax, st.up);
                 }
                 q.mean /= a.reps; q.sd /= a.reps; q.p05 /= a.reps; q.p95 /= a.reps; q.low /= a.reps; q.up /= a.reps;
-                std::printf("%-8s %7.2f %7.2f | %6.1f  %6.1f | %5.1f  %5.1f | %5.1f%% %5.1f%%\n", r.name.c_str(), F[j].mean, Mp, m.mean, q.mean, m.sd, q.sd, 100 * m.up, 100 * q.up);
-                f << r.name << "," << F[j].mean << "," << Mp << "," << fj.sd << "," << fj.tau << "," << m.mean << "," << q.mean << "," << m.sd << "," << q.sd << ","
-                  << m.p05 << "," << q.p05 << "," << m.p95 << "," << q.p95 << "," << m.up << "," << q.up << "," << m.low << "," << q.low << "\n";
-                se += (q.mean - m.mean) * (q.mean - m.mean); am.push_back(m.mean); mm += m.mean;
+                std::printf("%-8s %7.2f %7.2f | %6.1f  %6.1f | %5.1f  %5.1f | %5.1f%% %5.1f%%", r.name.c_str(), F[j].mean, Mp, mst.mean, q.mean, mst.sd, q.sd, 100 * mst.up, 100 * q.up);
+                if (a.refit) std::printf("   (k %.1f, M* %.2f, Mc %.2f)", pj.k, pj.threshold(), pj.Mc);
+                std::printf("\n");
+                f << r.name << "," << F[j].mean << "," << Mp << "," << fj.sd << "," << fj.tau << "," << mst.mean << "," << q.mean << "," << mst.sd << "," << q.sd << ","
+                  << mst.p05 << "," << q.p05 << "," << mst.p95 << "," << q.p95 << "," << mst.up << "," << q.up << "," << mst.low << "," << q.low << ","
+                  << pj.k << "," << pj.preload << "," << pj.mu << "," << pj.Mc << "," << qmin << "," << qmax << "," << umin << "," << umax << "\n";
+                eA.push_back(q.mean - mst.mean); eS.push_back(q.sd - mst.sd); eE.push_back(100 * (q.up - mst.up)); eI.push_back(100 * (q.low - mst.low));
+                am.push_back(mst.mean); mm += mst.mean;
             }
             mm /= am.size(); for (double v : am) ss += (v - mm) * (v - mm);
-            std::printf("mean disc angle against the records: RMSE %.2f deg  R2 %.3f\n", std::sqrt(se / am.size()), 1 - se / ss);
+            auto err = [](const std::vector<double>& e, const char* what, const char* unit) {
+                double s1 = 0, s2 = 0, mx = 0, b = 0;
+                for (double v : e) { s1 += std::fabs(v); s2 += v * v; b += v; mx = std::max(mx, std::fabs(v)); }
+                std::printf("  %-28s MAE %6.2f  RMSE %6.2f  max %6.2f  bias %+6.2f %s\n", what, s1 / e.size(), std::sqrt(s2 / e.size()), mx, b / e.size(), unit);
+                return s2;
+            };
+            // errors only when the predicted coupling is the tested one (same rotation range, same soil)
+            bool identified = false;   // parameter file written by 'identify' or 'sensitivity' (the tested coupling)
+            { std::ifstream pf(a.params); std::string l1; std::getline(pf, l1); identified = l1.find("identified disc model") != std::string::npos; }
+            const bool tested = identified && a.soil_scale == 1.0;
+            double se = 0; for (double v : eA) se += v * v;
+            if (tested) {
+                std::printf("prediction errors over the runs (predicted - measured):\n");
+                err(eA, "mean disc angle", "deg");
+                err(eS, "standard deviation of angle", "deg");
+                err(eE, "time on the end stop", "percentage points");
+                err(eI, "time on the initial stop", "percentage points");
+            }
+            std::printf("mean disc angle against the records: RMSE %.2f deg  R2 %.3f%s\n", std::sqrt(se / am.size()), 1 - se / ss,
+                        tested ? "" : "  (another coupling or soil than in the records: not a validation)");
         } else if (a.cmd == "spring") {
             // Spring dimensioning (EN 13906-3): check of the prototype spring and the most compact springs
             // of standard wire diameters that satisfy the selection rule in the tested and in a harder soil.
@@ -479,6 +533,12 @@ int main(int argc, char** argv) {
             for (auto& v : K.V) if (a.setting.empty() || v.setting == a.setting) { Mlo = std::min(Mlo, v.M); Mhi = std::max(Mhi, v.M); }
             const TorsionSpring& sp = rig.spring;
             const double Mfl = a.zq * a.sigma;   // amplitude of the slow fluctuation (z_q sigma of the selection rule)
+            SpringCriteria crit; crit.stress_factor = rig.stress_factor; crit.static_q = rig.static_q; crit.M_fl = Mfl;
+            crit.r6 = rig.fatigue_r6; crit.r5 = rig.fatigue_r5; crit.nf_min = rig.fatigue_nf_min;
+            std::printf("acceptance: static stress at the end stop %s q <= %.2f Rm (EN 13906-3, static loading)%s",
+                        rig.static_q ? "with" : "without", rig.stress_factor, rig.static_q ? " [static_q = 1]" : "");
+            if (rig.fatigue_nf_min > 0) std::printf("; fatigue safety factors >= %.2f\n", rig.fatigue_nf_min);
+            else std::printf("; fatigue safety factors reported, not enforced (fatigue_nf_min = 0)\n");
             auto c = check_spring(sp, p.threshold(), Mlo - Mfl, Mhi + Mfl, rig.disc.amax, rig.stress_factor, Mfl, rig.fatigue_r6, rig.fatigue_r5);
             const double Rm = sp.Rm > 0 ? sp.Rm : wire_rm_dh(sp.d);
             std::printf("prototype spring d %.2f mm  D %.1f mm  n %.2f: rate %.1f N*mm/deg (identified in soil %.1f)\n", sp.d, sp.D, sp.n, c.k, p.k);
@@ -486,14 +546,15 @@ int main(int argc, char** argv) {
                         Mlo * 1e3 / (PI * std::pow(sp.d, 3) / 32), Mhi * 1e3 / (PI * std::pow(sp.d, 3) / 32));
             std::printf("  end stop (M* %.1f N*m): torque %.1f N*m, stress %.0f N/mm2; permissible %.2f Rm = %.0f N/mm2 (Rm %.0f)  -> %s\n",
                         p.threshold(), c.M_end, c.sigma_end, rig.stress_factor, c.sigma_allow, Rm, c.stress_ok ? "OK" : "EXCEEDED");
+            std::printf("  with the correction factor q = %.3f the stress at the end stop is %.0f N/mm2\n", c.q, c.sigma_end_q);
             std::printf("  inner diameter at the end stop %.1f mm, outer diameter %.1f mm, body length %.1f mm\n", c.Di_end, c.Do, c.Lk);
             std::printf("  fatigue (Gerber): fluctuation %.0f +- %.0f N/mm2, safety factor %.2f (1e6 cycles); operating range %.0f-%.0f N/mm2, %.2f (1e5 cycles)\n",
                         c.sigma_fm, c.sigma_fa, c.nf_fl, c.sigma_lo, c.sigma_hi, c.nf_range);
             std::ofstream f(o + "spring_design.csv"), g(o + "spring_chart.csv");
-            f << "soil_scale,k_min,M_lo,M_hi,d_mm,D_mm,n,k,beta_deg,M_end,sigma_end,sigma_allow,sigma_q_lo,sigma_q_hi,Di_end,Do,Lk,mass_kg,amax_deg,sigma_fa,sigma_fm,nf_fluct_1e6,nf_range_1e5\n";
+            f << "soil_scale,k_min,M_lo,M_hi,d_mm,D_mm,n,k,beta_deg,M_end,sigma_end,sigma_allow,sigma_q_lo,sigma_q_hi,Di_end,Do,Lk,mass_kg,amax_deg,sigma_fa,sigma_fm,nf_fluct_1e6,nf_range_1e5,sigma_end_q\n";
             g << "soil_scale,D_mm,k_min,M_end,d_mm,n_for_kmin,sigma_end,sigma_allow\n";
             f << "prototype,," << Mlo << "," << Mhi << "," << sp.d << "," << sp.D << "," << sp.n << "," << c.k << "," << c.beta << "," << c.M_end << "," << c.sigma_end << ","
-              << c.sigma_allow << "," << c.sigma_lo << "," << c.sigma_hi << "," << c.Di_end << "," << c.Do << "," << c.Lk << "," << c.mass << "," << rig.disc.amax << "," << c.sigma_fa << "," << c.sigma_fm << "," << c.nf_fl << "," << c.nf_range << "\n";
+              << c.sigma_allow << "," << c.sigma_lo << "," << c.sigma_hi << "," << c.Di_end << "," << c.Do << "," << c.Lk << "," << c.mass << "," << rig.disc.amax << "," << c.sigma_fa << "," << c.sigma_fm << "," << c.nf_fl << "," << c.nf_range << "," << c.sigma_end_q << "\n";
             // shortest spring that meets the rule: largest mean coil diameter within Do_max for every standard wire
             auto shortest = [&](const SelectionRule& sr, double am, std::pair<TorsionSpring, SpringCheck>& best) {
                 bool found = false;
@@ -501,8 +562,8 @@ int main(int argc, char** argv) {
                     TorsionSpring t; t.d = d; t.D = std::floor((rig.limits.Do_max - d) / rig.limits.D_step) * rig.limits.D_step; t.E = sp.E; t.Rm = sp.Rm;
                     t.n = std::floor(coils_for_rate(sr.k_min, d, t.D, sp.E) * 4.0) / 4.0;
                     if (t.n < 2) continue;
-                    auto q = check_spring(t, sr.M_lo, sr.M_lo, sr.M_hi, am, rig.stress_factor);
-                    if (!q.stress_ok || q.Di_end < rig.limits.Di_min) continue;
+                    auto q = check_spring(t, sr.M_lo, sr.M_lo, sr.M_hi, am, crit);
+                    if (!q.stress_ok || !q.fatigue_ok || q.Di_end < rig.limits.Di_min) continue;
                     if (!found || q.Lk < best.second.Lk) { best = {t, q}; found = true; }
                 }
                 return found;
@@ -526,26 +587,27 @@ int main(int argc, char** argv) {
                       << Mend * 1e3 / (PI * d * d * d / 32) << "," << rig.stress_factor * (sp.Rm > 0 ? sp.Rm : wire_rm_dh(d)) << "\n";
             }
             auto put = [&](const std::string& tag, double sc, double am, const SelectionRule& sr, std::pair<TorsionSpring, SpringCheck> x) {
-                x.second = check_spring(x.first, sr.M_lo, sr.M_lo, sr.M_hi, am, rig.stress_factor, a.zq * a.sigma, rig.fatigue_r6, rig.fatigue_r5);
+                x.second = check_spring(x.first, sr.M_lo, sr.M_lo, sr.M_hi, am, crit);
                 std::printf("  %-9s d %.1f  D %.1f  n %.2f  k %.1f  beta %.0f deg  range %.0f deg  M_end %.1f  stress %.0f/%.0f  Di(end) %.1f  Do %.1f  L %.0f mm  %.2f kg\n",
                             tag.c_str(), x.first.d, x.first.D, x.first.n, x.second.k, x.second.beta, am, x.second.M_end, x.second.sigma_end, x.second.sigma_allow,
                             x.second.Di_end, x.second.Do, x.second.Lk, x.second.mass);
                 std::printf("            fatigue (Gerber): fluctuation %.0f +- %.0f N/mm2, safety factor %.2f (1e6); operating range %.0f-%.0f N/mm2, %.2f (1e5)\n",
                             x.second.sigma_fm, x.second.sigma_fa, x.second.nf_fl, x.second.sigma_lo, x.second.sigma_hi, x.second.nf_range);
+                std::printf("            stress at the end stop with q = %.3f: %.0f N/mm2\n", x.second.q, x.second.sigma_end_q);
                 f << sc << "_" << tag << "," << sr.k_min << "," << sr.M_lo << "," << sr.M_hi << "," << x.first.d << "," << x.first.D << "," << x.first.n << "," << x.second.k << ","
                   << x.second.beta << "," << x.second.M_end << "," << x.second.sigma_end << "," << x.second.sigma_allow << "," << x.second.sigma_lo << ","
-                  << x.second.sigma_hi << "," << x.second.Di_end << "," << x.second.Do << "," << x.second.Lk << "," << x.second.mass << "," << am << "," << x.second.sigma_fa << "," << x.second.sigma_fm << "," << x.second.nf_fl << "," << x.second.nf_range << "\n";
+                  << x.second.sigma_hi << "," << x.second.Di_end << "," << x.second.Do << "," << x.second.Lk << "," << x.second.mass << "," << am << "," << x.second.sigma_fa << "," << x.second.sigma_fm << "," << x.second.nf_fl << "," << x.second.nf_range << "," << x.second.sigma_end_q << "\n";
             };
             for (double sc : {1.0, 1.5}) {
                 // (1) full rotation range, diameters of the envelope, any length; (2) largest range within the whole envelope
                 auto sr = K.rule(a, sc);
-                std::printf("soil scale %.1f: rotation range %.0f deg -> k >= %.0f N*mm/deg, M* = %.1f N*m, torque up to %.1f N*m\n", sc, rig.disc.amax, sr.k_min, sr.M_lo, sr.M_hi);
+                std::printf("soil scale %.1f: rotation range %.0f deg -> k >= %.0f N*mm/deg, design threshold torque M*d = %.1f N*m, torque up to %.1f N*m\n", sc, rig.disc.amax, sr.k_min, sr.M_lo, sr.M_hi);
                 std::pair<TorsionSpring, SpringCheck> full;
                 if (shortest(sr, rig.disc.amax, full)) put("full", sc, rig.disc.amax, sr, full);   // full range, any length
                 double am = rig.disc.amax; std::vector<std::pair<TorsionSpring, SpringCheck>> D;
                 for (; am >= 10 - 1e-9; am -= 1) {
                     sr = K.rule(a, sc, am);
-                    D = design_springs(sr.k_min, sr.M_lo, sr.M_lo, sr.M_hi, am, rig.limits, sp.E, rig.stress_factor);
+                    D = design_springs(sr.k_min, sr.M_lo, sr.M_lo, sr.M_hi, am, rig.limits, sp.E, crit);
                     if (!D.empty()) break;
                 }
                 std::printf("  envelope Do <= %.0f, Di(end) >= %.1f, L <= %.0f mm: ", rig.limits.Do_max, rig.limits.Di_min, rig.limits.L_max);
@@ -560,6 +622,108 @@ int main(int argc, char** argv) {
                    << " mm, n " << best.first.n << ", rotation range " << am << " deg (soil scale " << sc << ")\n";
                 fq << "k = " << q.k << "\npreload = " << q.preload << "\nmu = " << q.mu << "\nMc = " << q.Mc << "\nJ = " << q.J << "\namax = " << q.amax << "\n";
             }
+        } else if (a.cmd == "sensitivity") {
+            // Calibration checks (since 1.1.0): (1) the inertia term J*alpha'' neglected when the soil torque is taken as the
+            // shaft torque minus the drive-train losses; (2) the shaft acceleration seen by the torque sensor; (3) the
+            // identified parameters for other cut-off frequencies of the low-pass filter.
+            auto R = load(T, a.setting, a.phase.empty() ? "angle" : a.phase);
+            const DiscParams p0 = read_params(a.params);
+            FitOptions fo; fo.base = rig.disc;
+            const double J = rig.disc.J;
+            std::printf("inertia term J*alpha'' (J = %.3f kg*m2) against the slow soil torque, soil phase:\n", J);
+            std::printf("%-8s %10s %10s %12s %12s %12s %12s\n", "run", "SD Mg", "RMS Ja''", "max|Ja''|", "RMS Ja''raw", "RMS th''", "ratio");
+            std::vector<Run> Ri = R;
+            double rmax = 0;
+            for (size_t j = 0; j < R.size(); ++j) {
+                const Run& r = R[j];
+                std::vector<double> al(r.alpha_deg.size());
+                for (size_t i = 0; i < al.size(); ++i) al[i] = deg2rad(r.alpha_deg[i]);
+                auto alf = butter_lowpass_filtfilt(al, rig.lowpass_hz, 1.0 / r.dt, 4);
+                auto acc = savgol(alf, 51, 3, 2, r.dt), accr = savgol(al, 51, 3, 2, r.dt), thc = savgol(butter_lowpass_filtfilt(r.theta_rad, rig.lowpass_hz, 1.0 / r.dt, 4), 51, 3, 2, r.dt);
+                std::vector<double> mg, ja, jr, tt;
+                for (size_t i = 0; i < al.size(); ++i) if (r.in_soil[i]) { mg.push_back(r.Mf[i]); ja.push_back(J * acc[i]); jr.push_back(J * accr[i]); tt.push_back(thc[i]); }
+                auto rms = [](const std::vector<double>& x) { double s = 0; for (double v : x) s += v * v; return std::sqrt(s / x.size()); };
+                double mx = 0; for (double v : ja) mx = std::max(mx, std::fabs(v));
+                const double ratio = rms(ja) / stdev(mg); rmax = std::max(rmax, ratio);
+                std::printf("%-8s %10.3f %10.4f %12.4f %12.4f %12.3f %11.1f%%\n", r.name.c_str(), stdev(mg), rms(ja), mx, rms(jr), rms(tt), 100 * ratio);
+                for (size_t i = 0; i < al.size(); ++i) Ri[j].Mf[i] = r.Mf[i] + J * acc[i];   // soil torque with the inertia term
+            }
+            std::printf("largest RMS of the inertia term: %.1f %% of the SD of the slow soil torque\n", 100 * rmax);
+            auto F0 = fit(ptrs(R), fo), F1 = fit(ptrs(Ri), fo);
+            std::printf("identification without / with the inertia term: M* %.2f / %.2f N*m, k %.1f / %.1f N*mm/deg, Mc %.3f / %.3f N*m, mu %.3f / %.3f, RMSE %.2f / %.2f deg\n",
+                        F0.p.threshold(), F1.p.threshold(), F0.p.k, F1.p.k, F0.p.Mc, F1.p.Mc, F0.p.mu, F1.p.mu, F0.m.rmse, F1.m.rmse);
+            std::ofstream fs(o + "sensitivity_filter.csv");
+            fs << "lowpass_hz,k_Nmm_deg,preload_deg,mu,Mc_Nm,Mstar_Nm,rmse_deg,r2,sd_Mg_Nm,tau_s\n";
+            std::printf("low-pass cut-off of the soil torque:\n%8s %8s %8s %7s %7s %8s %7s %7s %8s %7s\n", "fc (Hz)", "k", "preload", "mu", "Mc", "M*", "RMSE", "R2", "SD Mg", "tau");
+            const double fc0 = rig.lowpass_hz;
+            for (double fc : {0.75, 1.0, 1.5, 2.0, 3.0, 4.0}) {
+                rig.lowpass_hz = fc;
+                auto Rf = load(T, a.setting, a.phase.empty() ? "angle" : a.phase);
+                auto Ff = fit(ptrs(Rf), fo);
+                double s2 = 0; std::vector<double> taus; for (auto& r : Rf) { auto x = fluctuation(r); s2 += x.sd * x.sd; taus.push_back(x.tau); }
+                std::printf("%8.2f %8.1f %8.1f %7.3f %7.3f %8.2f %7.2f %7.3f %8.2f %7.2f\n", fc, Ff.p.k, Ff.p.preload, Ff.p.mu, Ff.p.Mc, Ff.p.threshold(), Ff.m.rmse, Ff.m.r2,
+                            std::sqrt(s2 / Rf.size()), percentile(taus, 50));
+                fs << fc << "," << Ff.p.k << "," << Ff.p.preload << "," << Ff.p.mu << "," << Ff.p.Mc << "," << Ff.p.threshold() << "," << Ff.m.rmse << "," << Ff.m.r2 << ","
+                   << std::sqrt(s2 / Rf.size()) << "," << percentile(taus, 50) << "\n";
+            }
+            rig.lowpass_hz = fc0;
+            // profile along the valley: stiffness fixed, preload, damping and friction refitted; the parameter files
+            // can be passed to 'virtual' to see how the predictions depend on the stiffness at a near-optimal fit
+            const double k_geo = spring_rate(rig.spring);
+            std::ofstream fp(o + "sensitivity_profile.csv");
+            fp << "k_fixed_Nmm_deg,preload_deg,mu,Mc_Nm,Mstar_Nm,rmse_deg,r2,params_file\n";
+            std::printf("profile over the stiffness (preload, damping and dry friction refitted; spring rate of the configured spring %.1f N*mm/deg):\n", k_geo);
+            for (double kf : {100.0, 115.0, 125.0, k_geo, 150.0, 170.0}) {
+                FitOptions fk = fo; fk.fixed[0] = kf; fk.x0[0] = kf; fk.x0[1] = rad2deg(p0.threshold() / k_si(kf));
+                auto Fk = fit(ptrs(R), fk);
+                char nm[64]; std::snprintf(nm, sizeof nm, "params_k%.1f.txt", kf);
+                write_params(o + nm, Fk.p, Fk.m);
+                std::printf("  k %6.1f  preload %6.1f deg  mu %.3f  Mc %.3f  M* %.2f N*m  RMSE %.2f deg  R2 %.3f  -> %s\n", kf, Fk.p.preload, Fk.p.mu, Fk.p.Mc, Fk.p.threshold(), Fk.m.rmse, Fk.m.r2, nm);
+                fp << kf << "," << Fk.p.preload << "," << Fk.p.mu << "," << Fk.p.Mc << "," << Fk.p.threshold() << "," << Fk.m.rmse << "," << Fk.m.r2 << "," << nm << "\n";
+            }
+        } else if (a.cmd == "convergence") {
+            // Numerical settings (since 1.1.0): RK4 sub-steps of the disc model, time resolution of the minimum tip
+            // distance and raster resolution of the uncut element, for the disc model given by --params.
+            auto Rt = load(T, "", "travel");
+            Calib K = calibrate(T, Rt, a, "");
+            auto R = load(T, a.setting, a.phase.empty() ? "angle" : a.phase);
+            const DiscParams p = read_params(a.params);
+            std::printf("RK4 sub-steps per 2 ms sample, measured soil torque of all runs:\n");
+            for (int ns : {2, 5, 10, 20, 40, 80}) { auto mt = metrics(ptrs(R), p, ns); std::printf("  nsub %3d  RMSE %.4f deg  R2 %.5f\n", ns, mt.rmse, mt.r2); }
+            double s2 = 0; std::vector<double> taus;
+            for (auto& r : R) { auto x = fluctuation(r); s2 += x.sd * x.sd; taus.push_back(x.tau); }
+            Fluct fl; fl.sd = std::sqrt(s2 / R.size()); fl.tau = percentile(taus, 50);
+            const double dt = R[0].dt; const size_t warm = (size_t)(3.0 / dt), n = (size_t)(a.duration / dt);
+            RowGeometry G; G.r = a.radius; G.z = a.z; G.phi_deg = a.phi; G.a = a.spacing > 0 ? a.spacing : 2 * a.radius;
+            std::ofstream fc(o + "convergence.csv");
+            fc << "run,nsub,a_mean,a_sd,a_p05,a_p95,init_stop,end_stop,tip_subsamples,tip_dmin_m,res_m,uncut_m\n";
+            std::printf("synthetic load, disc model of --params (mean, SD, 5-95 %%, time on the stops) against the RK4 sub-steps:\n");
+            std::vector<std::string> seen;
+            for (size_t j = 0; j < R.size(); ++j) {
+                const Entry* e = nullptr; for (auto& x : T) if (x.name == R[j].name) e = &x;
+                if (std::find(seen.begin(), seen.end(), e->variant) != seen.end()) continue;
+                seen.push_back(e->variant);
+                const Variant& v = K.V[K.variant(e->setting, e->variant)];
+                const double Mm = K.L.torque(e->setting, v.u, v.omega);
+                Rng g(2000 + (unsigned)j);
+                auto x1 = ou_process(fl.sd, fl.tau, dt, warm + n, g), x2 = ou_process(fl.sd, fl.tau, dt, warm + n, g);
+                for (size_t i = 0; i < x1.size(); ++i) { x1[i] += Mm; x2[i] += Mm; }
+                for (int ns : {5, 10, 20, 40, 80}) {
+                    auto st = disc_stats(simulate(x1, dt, p, ns), p.amax, warm, warm + n);
+                    std::printf("  %-8s nsub %2d  mean %7.3f  SD %6.3f  %6.2f-%6.2f deg  stops %5.2f%% %5.2f%%\n", R[j].name.c_str(), ns, st.mean, st.sd, st.p05, st.p95, 100 * st.low, 100 * st.up);
+                    fc << R[j].name << "," << ns << "," << st.mean << "," << st.sd << "," << st.p05 << "," << st.p95 << "," << st.low << "," << st.up << ",,,,\n";
+                }
+                auto a1 = simulate(x1, dt, p, 10), a2 = simulate(x2, dt, p, 10);
+                a1.erase(a1.begin(), a1.begin() + warm); a2.erase(a2.begin(), a2.begin() + warm);
+                std::printf("  %-8s minimum tip distance against the points per sample:", R[j].name.c_str());
+                for (int s : {1, 2, 4, 8, 16, 32}) { double d = min_tip_distance(G, v.omega, a1, a2, dt, s); std::printf("  %d: %.2f mm", s, d * 1e3); fc << R[j].name << ",,,,,,,," << s << "," << d << ",,\n"; }
+                std::printf("\n  %-8s largest uncut element against the raster:", R[j].name.c_str());
+                for (double res : {0.002, 0.001, 0.0005}) {
+                    auto rr = row_analysis(G, v.omega, v.u, a1, a2, dt, res, 0, 2.0);
+                    std::printf("  %.1f mm: %.2f mm", res * 1e3, rr.uncut * 1e3); fc << R[j].name << ",,,,,,,,,," << res << "," << rr.uncut << "\n";
+                }
+                std::printf("\n");
+            }
         } else if (a.cmd == "row") {
             // Two adjacent rotors of a row designed from the geometry: synthetic soil loads (mean-load model,
             // fluctuation of the records, correlation load_corr), disc model, tine clearance and uncut element.
@@ -570,7 +734,9 @@ int main(int argc, char** argv) {
             double s2 = 0; std::vector<double> taus;
             for (auto& r : R) { auto x = fluctuation(r); s2 += x.sd * x.sd; taus.push_back(x.tau); }
             Fluct fl; fl.sd = std::sqrt(s2 / R.size()); fl.tau = percentile(taus, 50);
-            const double rho = rig.load_corr, dt = R[0].dt;
+            const double rho = a.corr > -2 ? a.corr : rig.load_corr, dt = R[0].dt;
+            if (rho < -1 || rho > 1) throw std::runtime_error("--corr must be within -1..1");
+            double band_lo = p.amax, band_hi = 0;   // range of the simulated disc angles (0.5-99.5 %) over all runs
             RowGeometry G; G.r = a.radius; G.z = a.z; G.phi_deg = a.phi; G.a = a.spacing > 0 ? a.spacing : 2 * a.radius;
             std::printf("row of rotors: r %.3f m, z %d, spacing %.3f m (tine path overlap %.1f mm), phase offset %.1f deg,\n"
                         "load fluctuation SD %.2f N*m, tau %.2f s, correlation %.2f\n", G.r, G.z, G.a, (2 * G.r - G.a) * 1e3, G.phi_deg, fl.sd, fl.tau, rho);
@@ -596,6 +762,8 @@ int main(int argc, char** argv) {
                 a1.erase(a1.begin(), a1.begin() + warm); a2.erase(a2.begin(), a2.begin() + warm);
                 std::vector<double> da(a1.size()); for (size_t i = 0; i < da.size(); ++i) da[i] = a1[i] - a2[i];
                 auto st = disc_stats(a1, p.amax);
+                band_lo = std::min({band_lo, percentile(a1, 0.5), percentile(a2, 0.5)});
+                band_hi = std::max({band_hi, percentile(a1, 99.5), percentile(a2, 99.5)});
                 fr_ << R[j].name << "," << v.omega << "," << v.u << "," << K.L.bite(v.u, v.omega) << "," << G.r * v.omega / v.u << "," << Mm << "," << stdev(da) << ","
                     << percentile(da, 2.5) << "," << percentile(da, 97.5) << "," << st.mean << "," << st.up << "\n";
                 for (double sa = 0.180; sa <= 0.240 + 1e-9; sa += 0.005) {
@@ -605,9 +773,10 @@ int main(int argc, char** argv) {
                 }
                 {
                     auto rr = row_analysis(G, v.omega, v.u, a1, a2, dt, 0.001, 0.30, 2.0);
-                    std::printf("%-8s %5.0f rpm %.3f m/s  bite %4.1f mm  dalpha SD %4.1f deg (%.1f..%.1f)  clearance %5.1f mm (rigid %5.1f)  uncut %4.1f mm (rigid %4.1f)\n",
+                    const double cs = min_tip_distance(G, v.omega, a1, a2, dt, 8);   // including the instants between the samples
+                    std::printf("%-8s %5.0f rpm %.3f m/s  bite %4.1f mm  dalpha SD %4.1f deg (%.1f..%.1f)  tip distance %5.1f mm (between samples %5.1f; rigid %5.1f)  uncut %4.1f mm (rigid %4.1f)\n",
                                 R[j].name.c_str(), v.omega * 30 / PI, v.u, K.L.bite(v.u, v.omega), stdev(da), percentile(da, 2.5), percentile(da, 97.5),
-                                rr.clear_min * 1e3, rr.clear_rigid * 1e3, rr.uncut * 1e3, rr.uncut_rigid * 1e3);
+                                rr.clear_min * 1e3, cs * 1e3, rr.clear_rigid * 1e3, rr.uncut * 1e3, rr.uncut_rigid * 1e3);
                     std::ofstream fpth(o + "row_paths_" + R[j].name + ".csv");
                     fpth << "x_m,y_m,rotor_tine\n";
                     for (auto& q : rr.path) fpth << q[0] << "," << q[1] << "," << q[2] << "\n";
@@ -636,6 +805,29 @@ int main(int argc, char** argv) {
                     fp << R[j].name << "," << ph << "," << cr << "," << cm << "\n";
                 }
             }
+            // Deterministic worst case: smallest tip-to-tip distance and clearance between the tine blades over every
+            // combination of the two disc angles in the whole rotation range [0, amax] and in the range of the simulated
+            // angles, whatever the loads and their correlation. Blades: width tine_width, thickness tine_thickness.
+            const double crit_d = 0.020;
+            RowGeometry Gb = G; Gb.w = rig.tine_width; Gb.t = rig.tine_thickness;
+            std::ofstream fw(o + "row_worst.csv");
+            fw << "phi_deg,rigid_m,worst_full_range_m,worst_simulated_range_m,blade_rigid_m,blade_full_range_m,blade_simulated_range_m,full_lo_deg,full_hi_deg,sim_lo_deg,sim_hi_deg,tine_width_m,tine_thickness_m\n";
+            double win[6][2]; for (auto& w : win) { w[0] = -1; w[1] = -1; }
+            for (double ph = 0; ph <= 180 + 1e-9; ph += 1) {
+                RowGeometry Gp = G; Gp.phi_deg = ph; RowGeometry Bp = Gb; Bp.phi_deg = ph;
+                const double v[6] = {worst_tip_distance(Gp, 0, 0, 1.0), worst_tip_distance(Gp, 0, p.amax, 1.0), worst_tip_distance(Gp, band_lo, band_hi, 1.0),
+                                     worst_tine_distance(Bp, 0, 0, 1.0), worst_tine_distance(Bp, 0, p.amax, 1.0), worst_tine_distance(Bp, band_lo, band_hi, 1.0)};
+                fw << ph; for (double x : v) fw << "," << x;
+                fw << ",0," << p.amax << "," << band_lo << "," << band_hi << "," << Gb.w << "," << Gb.t << "\n";
+                for (int k = 0; k < 6; ++k) if (v[k] >= crit_d) { if (win[k][0] < 0) win[k][0] = ph; win[k][1] = ph; }
+            }
+            auto rng = [](const double* w) { char b[64]; if (w[0] < 0) std::snprintf(b, sizeof b, "none"); else std::snprintf(b, sizeof b, "%.0f-%.0f deg", w[0], w[1]); return std::string(b); };
+            std::printf("worst case over all load histories, phase offsets that keep %.0f mm:\n"
+                        "  tip-to-tip distance:  rigid tines %s;  any disc angles 0-%.0f deg %s;  disc angles of the simulation %.1f-%.1f deg %s\n",
+                        crit_d * 1e3, rng(win[0]).c_str(), p.amax, rng(win[1]).c_str(), band_lo, band_hi, rng(win[2]).c_str());
+            if (Gb.w > 0 || Gb.t > 0)
+                std::printf("  blade clearance (width %.0f mm, thickness %.0f mm):  rigid tines %s;  any disc angles 0-%.0f deg %s;  simulated angles %s\n",
+                            Gb.w * 1e3, Gb.t * 1e3, rng(win[3]).c_str(), p.amax, rng(win[4]).c_str(), rng(win[5]).c_str());
         } else {
             usage();
             return 1;
